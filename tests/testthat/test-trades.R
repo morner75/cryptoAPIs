@@ -37,6 +37,17 @@ test_that("get_upbit_trades has no duplicate sequential_id", {
   expect_equal(nrow(result), length(unique(result$sequential_id)))
 })
 
+test_that("get_upbit_trades crosses the UTC day boundary (KST 09:00)", {
+  skip_if_offline()
+  # Each daysAgo value is one UTC day and a cursor never pages past its start;
+  # a range spanning KST 09:00 used to come back with only the post-09:00 half.
+  nine <- as.POSIXct(paste(format(Sys.Date() - 1), "09:00:00"), tz = "Asia/Seoul")
+  result <- get_upbit_trades("BTC-KRW", from = nine - 1800, to = nine + 1800)
+  expect_true(any(result$time_kst < nine))
+  expect_true(any(result$time_kst >= nine))
+  expect_true(min(result$time_kst) < nine - 1500)
+})
+
 test_that("get_upbit_trades returns NULL for invalid market", {
   skip_if_offline()
   to   <- as.POSIXct(Sys.time(), tz = "Asia/Seoul")

@@ -26,16 +26,18 @@
 #' @importFrom stringr str_extract
 #' @export
 bithumb_trading_pairs <- function(market = NULL) {
-  if (!exists("pairs", envir = .bithumb_pairs_cache)) {
+  fetch <- function() {
     tryCatch({
-      res <- GET("https://api.bithumb.com/v1/market/all",
+      res <- .api_get("bithumb", "https://api.bithumb.com/v1/market/all",
                  query   = list(isDetails = "false"),
                  content_type("application/octet-stream"),
                  accept("application/json"))
       if (status_code(res) != 200) {
         message("\ube57\uc378 \uc624\ub958: HTTP ", status_code(res)); return(NULL)
       }
-      df <- fromJSON(content(res, as = "text", encoding = "UTF-8")) %>%
+      raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"))
+      if (length(raw) == 0) return(NULL)   # "[]": exchange down (see .cached_pairs)
+      df <- raw %>%
         transmute(
           exchange = "bithumb",
           asset    = str_extract(market, "(?<=\\-)\\w+$"),
@@ -43,11 +45,10 @@ bithumb_trading_pairs <- function(market = NULL) {
           symbol   = market,
           market   = paste(asset, quote, sep = "-")
         )
-      assign("pairs", df, envir = .bithumb_pairs_cache)
-    }, error = function(e) { message("\ube57\uc378 \uc624\ub958: ", e$message); return(NULL) })
+      df
+    }, error = function(e) { message("\ube57\uc378 \uc624\ub958: ", e$message); NULL })
   }
-  if (!exists("pairs", envir = .bithumb_pairs_cache)) return(NULL)
-  .pick_symbol(.bithumb_pairs_cache$pairs, market, "\ube57\uc378")
+  .cached_pairs(.bithumb_pairs_cache, "pairs", market, "\ube57\uc378", fetch, exch = "bithumb")
 }
 
 
@@ -75,6 +76,7 @@ bithumb_trading_pairs <- function(market = NULL) {
 #' @importFrom lubridate as_datetime
 #' @export
 fetch_bithumb <- function(market, count = 200) {
+  if (.exch_down("bithumb")) return(NULL)   # breaker open: skip (utils.R)
   sym <- bithumb_trading_pairs(market)
   if (is.null(sym)) { message("\ube57\uc378: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0(
@@ -82,7 +84,7 @@ fetch_bithumb <- function(market, count = 200) {
     "&count=", count
   )
   tryCatch({
-    res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0"), timeout(10))
+    res <- .api_get("bithumb", url, add_headers(`User-Agent` = "Mozilla/5.0"), timeout(10))
     if (status_code(res) != 200) return(NULL)
     parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"), flatten = TRUE)
     if (!is.data.frame(parsed)) {
@@ -132,6 +134,7 @@ fetch_bithumb <- function(market, count = 200) {
 #' @importFrom lubridate as_datetime
 #' @export
 fetch_bithumb_range <- function(market, from, to, unit = "min") {
+  if (.exch_down("bithumb")) return(NULL)   # breaker open: skip (utils.R)
   sym  <- bithumb_trading_pairs(market)
   if (is.null(sym)) { message("\ube57\uc378: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   path <- switch(unit, "min" = "minutes/1", "hour" = "minutes/60", "day" = "days",
@@ -143,7 +146,7 @@ fetch_bithumb_range <- function(market, from, to, unit = "min") {
       to_str <- format(cur_to, "%Y-%m-%dT%H:%M:%S", tz = "Asia/Seoul")
       url <- paste0("https://api.bithumb.com/v1/candles/", path,
                     "?market=", sym, "&count=200&to=", URLencode(to_str))
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0"), timeout(15))
+      res <- .api_get("bithumb", url, add_headers(`User-Agent` = "Mozilla/5.0"), timeout(15))
       if (status_code(res) != 200) break
       parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"), flatten = TRUE)
       if (is.null(parsed) || !is.data.frame(parsed) || nrow(parsed) == 0) break
@@ -210,6 +213,7 @@ fetch_bithumb_range <- function(market, from, to, unit = "min") {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 get_bithumb_trades <- function(market, from, to) {
+  if (.exch_down("bithumb")) return(NULL)   # breaker open: skip (utils.R)
   sym <- bithumb_trading_pairs(market)
   if (is.null(sym)) { message("\ube57\uc378: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   all_rows <- list()
@@ -224,7 +228,7 @@ get_bithumb_trades <- function(market, from, to) {
         url <- paste0("https://api.bithumb.com/v1/trades/ticks",
                       "?market=", sym, "&count=500&cursor=", .fmt_id(cursor))
       }
-      res <- GET(url, add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"),
+      res <- .api_get("bithumb", url, add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"),
                  timeout(15))
       if (status_code(res) != 200) {
         message("\ube57\uc378 HTTP ", status_code(res), " / ", market,
@@ -292,6 +296,7 @@ get_bithumb_trades <- function(market, from, to) {
 #' @importFrom jsonlite fromJSON
 #' @export
 get_bithumb_prices <- function(market) {
+  if (.exch_down("bithumb")) return(NULL)   # breaker open: skip (utils.R)
   syms <- vapply(market, function(m) {
     s <- bithumb_trading_pairs(m)
     if (is.null(s)) { message("\ube57\uc378: symbol \uc870\ud68c \uc2e4\ud328 (", m, ")"); NA_character_ }
@@ -305,7 +310,7 @@ get_bithumb_prices <- function(market) {
     "?markets=", paste(syms, collapse = ",")
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("bithumb", url,
                add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -370,6 +375,7 @@ get_bithumb_prices <- function(market) {
 #' @importFrom dplyr %>% arrange
 #' @export
 get_bithumb_orderbook <- function(market, count = 30, level = 0) {
+  if (.exch_down("bithumb")) return(NULL)   # breaker open: skip (utils.R)
   sym <- bithumb_trading_pairs(market)
   if (is.null(sym)) { message("\ube57\uc378: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0(
@@ -377,7 +383,7 @@ get_bithumb_orderbook <- function(market, count = 30, level = 0) {
     "?markets=", sym, "&count=", count, "&level=", level
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("bithumb", url,
                add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"),
                timeout(10))
     if (status_code(res) != 200) return(NULL)

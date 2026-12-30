@@ -28,14 +28,16 @@
 #' @importFrom stringr str_c
 #' @export
 coinone_trading_pairs <- function(market = NULL, quote = "KRW") {
-  if (!exists(quote, envir = .coinone_pairs_cache)) {
+  fetch <- function() {
     tryCatch({
-      res <- GET(str_c("https://api.coinone.co.kr/public/v2/markets/", quote),
+      res <- .api_get("coinone", str_c("https://api.coinone.co.kr/public/v2/markets/", quote),
                  accept("application/json"))
       if (status_code(res) != 200) {
         message("\ucf54\uc778\uc6d0 \uc624\ub958: HTTP ", status_code(res)); return(NULL)
       }
-      df <- fromJSON(content(res, as = "text", encoding = "UTF-8")) %>%
+      raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"))
+      if (length(raw) == 0) return(NULL)   # "[]": exchange down (see .cached_pairs)
+      df <- raw %>%
         `[[`("markets") %>%
         transmute(
           exchange = "coinone",
@@ -44,11 +46,10 @@ coinone_trading_pairs <- function(market = NULL, quote = "KRW") {
           symbol   = target_currency,
           market   = paste(asset, quote, sep = "-")
         )
-      assign(quote, df, envir = .coinone_pairs_cache)
-    }, error = function(e) { message("\ucf54\uc778\uc6d0 \uc624\ub958: ", e$message); return(NULL) })
+      df
+    }, error = function(e) { message("\ucf54\uc778\uc6d0 \uc624\ub958: ", e$message); NULL })
   }
-  if (!exists(quote, envir = .coinone_pairs_cache)) return(NULL)
-  .pick_symbol(get(quote, envir = .coinone_pairs_cache), market, "\ucf54\uc778\uc6d0")
+  .cached_pairs(.coinone_pairs_cache, quote, market, "\ucf54\uc778\uc6d0", fetch, exch = "coinone")
 }
 
 
@@ -76,6 +77,7 @@ coinone_trading_pairs <- function(market = NULL, quote = "KRW") {
 #' @importFrom stringr str_extract
 #' @export
 fetch_coinone <- function(market, count = 200) {
+  if (.exch_down("coinone")) return(NULL)   # breaker open: skip (utils.R)
   quote <- str_extract(market, "[^-]+$")
   sym   <- coinone_trading_pairs(market, quote = quote)
   if (is.null(sym)) { message("\ucf54\uc778\uc6d0: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
@@ -84,7 +86,7 @@ fetch_coinone <- function(market, count = 200) {
     "?interval=1m&size=", count
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("coinone", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -150,12 +152,13 @@ fetch_coinone <- function(market, count = 200) {
 #' @importFrom stringr str_extract
 #' @export
 get_coinone_trades <- function(market, from, to) {
+  if (.exch_down("coinone")) return(NULL)   # breaker open: skip (utils.R)
   quote_cur <- str_extract(market, "[^-]+$")
   sym <- coinone_trading_pairs(market, quote = quote_cur)
   if (is.null(sym)) { message("\ucf54\uc778\uc6d0: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0("https://api.coinone.co.kr/public/v2/trades/", quote_cur, "/", sym, "?size=200")
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("coinone", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(15))
     if (status_code(res) != 200) return(NULL)
@@ -225,6 +228,7 @@ get_coinone_trades <- function(market, from, to) {
 #' @importFrom stringr str_extract
 #' @export
 get_coinone_prices <- function(market) {
+  if (.exch_down("coinone")) return(NULL)   # breaker open: skip (utils.R)
   parsed_markets <- data.frame(
     market = market,
     asset  = toupper(str_extract(market, "^[^-]+")),
@@ -241,7 +245,7 @@ get_coinone_prices <- function(market) {
       "?additional_data=true"
     )
     tryCatch({
-      res <- GET(url,
+      res <- .api_get("coinone", url,
                  add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                  timeout(10))
       if (status_code(res) != 200) {
@@ -327,6 +331,7 @@ get_coinone_prices <- function(market) {
 #' @importFrom stringr str_extract
 #' @export
 get_coinone_orderbook <- function(market, count = 30) {
+  if (.exch_down("coinone")) return(NULL)   # breaker open: skip (utils.R)
   quote_cur <- str_extract(market, "[^-]+$")
   sym <- coinone_trading_pairs(market, quote = quote_cur)
   if (is.null(sym)) { message("\ucf54\uc778\uc6d0: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
@@ -334,7 +339,7 @@ get_coinone_orderbook <- function(market, count = 30) {
     "https://api.coinone.co.kr/public/v2/orderbook/", quote_cur, "/", sym
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("coinone", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) return(NULL)
@@ -397,6 +402,7 @@ get_coinone_orderbook <- function(market, count = 30) {
 #' @importFrom stringr str_extract
 #' @export
 fetch_coinone_range <- function(market, from, to, unit = "min") {
+  if (.exch_down("coinone")) return(NULL)   # breaker open: skip (utils.R)
   quote <- str_extract(market, "[^-]+$")
   sym   <- coinone_trading_pairs(market, quote = quote)
   if (is.null(sym)) { message("\ucf54\uc778\uc6d0: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
@@ -409,7 +415,7 @@ fetch_coinone_range <- function(market, from, to, unit = "min") {
     repeat {
       url <- paste0("https://api.coinone.co.kr/public/v2/chart/", quote, "/", sym,
                     "?interval=", interval_str, "&size=500&timestamp=", cur_ts)
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(15))
+      res <- .api_get("coinone", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(15))
       if (status_code(res) != 200) break
       parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"), flatten = TRUE)
       if (is.null(parsed$result) || parsed$result != "success") break

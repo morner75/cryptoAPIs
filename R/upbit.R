@@ -26,15 +26,17 @@
 #' @importFrom stringr str_extract
 #' @export
 upbit_trading_pairs <- function(market = NULL) {
-  if (!exists("pairs", envir = .upbit_pairs_cache)) {
+  fetch <- function() {
     tryCatch({
-      res <- GET("https://api.upbit.com/v1/market/all",
+      res <- .api_get("upbit", "https://api.upbit.com/v1/market/all",
                  query   = list(is_details = "false"),
                  accept("application/json"))
       if (status_code(res) != 200) {
         message("\uc5c5\ube44\ud2b8 \uc624\ub958: HTTP ", status_code(res)); return(NULL)
       }
-      df <- fromJSON(content(res, as = "text", encoding = "UTF-8")) %>%
+      raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"))
+      if (length(raw) == 0) return(NULL)   # "[]": exchange down (see .cached_pairs)
+      df <- raw %>%
         transmute(
           exchange = "upbit",
           asset    = str_extract(market, "(?<=\\-)\\w+$"),
@@ -42,11 +44,10 @@ upbit_trading_pairs <- function(market = NULL) {
           symbol   = market,
           market   = paste(asset, quote, sep = "-")
         )
-      assign("pairs", df, envir = .upbit_pairs_cache)
-    }, error = function(e) { message("\uc5c5\ube44\ud2b8 \uc624\ub958: ", e$message); return(NULL) })
+      df
+    }, error = function(e) { message("\uc5c5\ube44\ud2b8 \uc624\ub958: ", e$message); NULL })
   }
-  if (!exists("pairs", envir = .upbit_pairs_cache)) return(NULL)
-  .pick_symbol(.upbit_pairs_cache$pairs, market, "\uc5c5\ube44\ud2b8")
+  .cached_pairs(.upbit_pairs_cache, "pairs", market, "\uc5c5\ube44\ud2b8", fetch, exch = "upbit")
 }
 
 
@@ -73,6 +74,7 @@ upbit_trading_pairs <- function(market = NULL) {
 #' @importFrom dplyr %>% arrange
 #' @export
 fetch_upbit <- function(market, count = 60) {
+  if (.exch_down("upbit")) return(NULL)   # breaker open: skip (utils.R)
   sym <- upbit_trading_pairs(market)
   if (is.null(sym)) { message("\uc5c5\ube44\ud2b8: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0(
@@ -80,7 +82,7 @@ fetch_upbit <- function(market, count = 60) {
     "?market=", sym, "&count=", count
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("upbit", url,
                add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"),
                timeout(10))
     if (status_code(res) != 200) return(NULL)
@@ -130,6 +132,7 @@ fetch_upbit <- function(market, count = 60) {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 fetch_upbit_range <- function(market, from, to, unit = "min") {
+  if (.exch_down("upbit")) return(NULL)   # breaker open: skip (utils.R)
   sym  <- upbit_trading_pairs(market)
   if (is.null(sym)) { message("\uc5c5\ube44\ud2b8: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   path <- switch(unit, "min" = "minutes/1", "hour" = "minutes/60", "day" = "days",
@@ -141,7 +144,7 @@ fetch_upbit_range <- function(market, from, to, unit = "min") {
       to_str <- format(cur_to, "%Y-%m-%dT%H:%M:%S", tz = "UTC")
       url <- paste0("https://api.upbit.com/v1/candles/", path,
                     "?market=", sym, "&count=200&to=", URLencode(to_str))
-      res <- GET(url, add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"), timeout(15))
+      res <- .api_get("upbit", url, add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"), timeout(15))
       if (status_code(res) != 200) break
       raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"), flatten = TRUE)
       if (is.null(raw) || length(raw) == 0 || !is.data.frame(raw)) break
@@ -179,6 +182,11 @@ fetch_upbit_range <- function(market, from, to, unit = "min") {
 #' trades between `from` and `to`. The first page uses `to` as the upper bound;
 #' subsequent pages use the `sequential_id` cursor returned by each response.
 #'
+#' The endpoint serves one **UTC day** per `daysAgo` value (KST 09:00 to 09:00),
+#' and pagination never crosses that boundary. When a day is exhausted the
+#' function moves to the previous day (`daysAgo + 1`) until it reaches `from`.
+#' Upbit keeps at most 7 past days; anything older is dropped with a message.
+#'
 #' @param market Character. Market in `"ASSET-QUOTE"` format (e.g., `"BTC-KRW"`).
 #' @param from POSIXct or Date. Start of the range (inclusive).
 #' @param to POSIXct or Date. End of the range (inclusive).
@@ -208,21 +216,37 @@ fetch_upbit_range <- function(market, from, to, unit = "min") {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 get_upbit_trades <- function(market, from, to) {
+  if (.exch_down("upbit")) return(NULL)   # breaker open: skip (utils.R)
   sym <- upbit_trading_pairs(market)
   if (is.null(sym)) { message("\uc5c5\ube44\ud2b8: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
+  from <- as.POSIXct(from, tz = "Asia/Seoul")
+  to   <- as.POSIXct(to,   tz = "Asia/Seoul")
   all_rows <- list()
-  cursor   <- NULL
+  # daysAgo counts UTC days back from today; each value is one UTC day (KST 09:00~09:00)
+  # and a cursor never pages past its start. Without this, everything before
+  # KST 09:00 was silently lost whenever the range crossed that boundary.
+  today_utc <- as.Date(Sys.time(), tz = "UTC")
+  days_ago  <- max(0L, as.integer(today_utc - as.Date(to, tz = "UTC")))
+  cursor    <- NULL
   tryCatch({
     repeat {
-      if (is.null(cursor)) {
-        to_str <- format(to, "%H:%M:%S", tz = "UTC")
-        url <- paste0("https://api.upbit.com/v1/trades/ticks",
-                      "?market=", sym, "&count=500&to=", to_str)
-      } else {
-        url <- paste0("https://api.upbit.com/v1/trades/ticks",
-                      "?market=", sym, "&count=500&cursor=", .fmt_id(cursor))
+      if (days_ago > 7L) {
+        message("\uc5c5\ube44\ud2b8 \uccb4\uacb0: 7\uc77c\ubcf4\ub2e4 \uc624\ub798\ub41c \uad6c\uac04\uc740 \uc81c\uacf5\ub418\uc9c0 \uc54a\uc74c / ", market,
+                " (", format(from, "%Y-%m-%d %H:%M"), " ~ ",
+                format(as.POSIXct(today_utc - 7L, tz = "UTC"), "%Y-%m-%d %H:%M", tz = "Asia/Seoul"), " \ub204\ub77d)")
+        break
       }
-      res <- GET(url, add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"),
+      day_q <- if (days_ago > 0L) paste0("&daysAgo=", days_ago) else ""
+      url <- if (is.null(cursor)) {
+        to_q <- if (as.Date(to, tz = "UTC") == today_utc - days_ago)
+                  paste0("&to=", format(to, "%H:%M:%S", tz = "UTC")) else ""
+        paste0("https://api.upbit.com/v1/trades/ticks",
+               "?market=", sym, "&count=500", to_q, day_q)
+      } else {
+        paste0("https://api.upbit.com/v1/trades/ticks",
+               "?market=", sym, "&count=500&cursor=", .fmt_id(cursor), day_q)
+      }
+      res <- .api_get("upbit", url, add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"),
                  timeout(15))
       if (status_code(res) != 200) {
         message("\uc5c5\ube44\ud2b8 HTTP ", status_code(res), " / ", market,
@@ -230,22 +254,31 @@ get_upbit_trades <- function(market, from, to) {
         break
       }
       raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"), flatten = TRUE)
-      if (is.null(raw) || length(raw) == 0 || !is.data.frame(raw)) break
+      got <- !is.null(raw) && length(raw) > 0 && is.data.frame(raw)
 
-      df <- data.frame(
-        time_kst      = as.POSIXct(raw$timestamp / 1000,
-                                   origin = "1970-01-01", tz = "Asia/Seoul"),
-        trade_price   = as.numeric(raw$trade_price),
-        volume        = as.numeric(raw$trade_volume),
-        ask_bid       = raw$ask_bid,
-        sequential_id = as.numeric(raw$sequential_id),
-        stringsAsFactors = FALSE
-      )
-      all_rows <- c(all_rows, list(df))
+      if (got) {
+        df <- data.frame(
+          time_kst      = as.POSIXct(raw$timestamp / 1000,
+                                     origin = "1970-01-01", tz = "Asia/Seoul"),
+          trade_price   = as.numeric(raw$trade_price),
+          volume        = as.numeric(raw$trade_volume),
+          ask_bid       = raw$ask_bid,
+          sequential_id = as.numeric(raw$sequential_id),
+          stringsAsFactors = FALSE
+        )
+        all_rows <- c(all_rows, list(df))
+        if (min(df$time_kst) <= from) break
+      }
 
-      oldest <- min(df$time_kst)
-      if (oldest <= from || nrow(df) < 500) break
-      cursor <- min(df$sequential_id)
+      if (got && nrow(df) == 500) {
+        cursor <- min(df$sequential_id)
+      } else {
+        # this UTC day is exhausted; step back a day unless it already started before `from`
+        day_start <- as.POSIXct(format(today_utc - days_ago), tz = "UTC")
+        if (day_start <= from) break
+        days_ago <- days_ago + 1L
+        cursor   <- NULL
+      }
       Sys.sleep(0.15)
     }
     if (length(all_rows) == 0) return(NULL)
@@ -292,6 +325,7 @@ get_upbit_trades <- function(market, from, to) {
 #' @importFrom jsonlite fromJSON
 #' @export
 get_upbit_prices <- function(market) {
+  if (.exch_down("upbit")) return(NULL)   # breaker open: skip (utils.R)
   syms <- vapply(market, function(m) {
     s <- upbit_trading_pairs(m)
     if (is.null(s)) { message("\uc5c5\ube44\ud2b8: symbol \uc870\ud68c \uc2e4\ud328 (", m, ")"); NA_character_ }
@@ -305,7 +339,7 @@ get_upbit_prices <- function(market) {
     "?markets=", paste(syms, collapse = ",")
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("upbit", url,
                add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -370,6 +404,7 @@ get_upbit_prices <- function(market) {
 #' @importFrom dplyr %>% arrange
 #' @export
 get_upbit_orderbook <- function(market, count = 30, level = 0) {
+  if (.exch_down("upbit")) return(NULL)   # breaker open: skip (utils.R)
   sym <- upbit_trading_pairs(market)
   if (is.null(sym)) { message("\uc5c5\ube44\ud2b8: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0(
@@ -377,7 +412,7 @@ get_upbit_orderbook <- function(market, count = 30, level = 0) {
     "?markets=", sym, "&count=", count, "&level=", level
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("upbit", url,
                add_headers(accept = "application/json", `User-Agent` = "Mozilla/5.0"),
                timeout(10))
     if (status_code(res) != 200) return(NULL)

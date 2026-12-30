@@ -26,14 +26,16 @@
 #' @importFrom dplyr %>% filter transmute
 #' @export
 coinbase_trading_pairs <- function(market = NULL) {
-  if (!exists("pairs", envir = .coinbase_pairs_cache)) {
+  fetch <- function() {
     tryCatch({
-      res <- GET("https://api.exchange.coinbase.com/products",
+      res <- .api_get("coinbase", "https://api.exchange.coinbase.com/products",
                  accept("application/json"))
       if (status_code(res) != 200) {
         message("\ucf54\uc778\ubca0\uc774\uc2a4 \uc624\ub958: HTTP ", status_code(res)); return(NULL)
       }
-      df <- fromJSON(content(res, as = "text", encoding = "UTF-8")) %>%
+      raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"))
+      if (length(raw) == 0) return(NULL)   # "[]": exchange down (see .cached_pairs)
+      df <- raw %>%
         filter(status == "online") %>%
         transmute(
           exchange = "coinbase",
@@ -42,11 +44,10 @@ coinbase_trading_pairs <- function(market = NULL) {
           symbol   = id,
           market   = paste(asset, quote, sep = "-")
         )
-      assign("pairs", df, envir = .coinbase_pairs_cache)
-    }, error = function(e) { message("\ucf54\uc778\ubca0\uc774\uc2a4 \uc624\ub958: ", e$message); return(NULL) })
+      df
+    }, error = function(e) { message("\ucf54\uc778\ubca0\uc774\uc2a4 \uc624\ub958: ", e$message); NULL })
   }
-  if (!exists("pairs", envir = .coinbase_pairs_cache)) return(NULL)
-  .pick_symbol(.coinbase_pairs_cache$pairs, market, "\ucf54\uc778\ubca0\uc774\uc2a4")
+  .cached_pairs(.coinbase_pairs_cache, "pairs", market, "\ucf54\uc778\ubca0\uc774\uc2a4", fetch, exch = "coinbase")
 }
 
 
@@ -73,6 +74,7 @@ coinbase_trading_pairs <- function(market = NULL) {
 #' @importFrom dplyr %>% arrange
 #' @export
 fetch_coinbase <- function(market, count = 200) {
+  if (.exch_down("coinbase")) return(NULL)   # breaker open: skip (utils.R)
   sym <- coinbase_trading_pairs(market)
   if (is.null(sym)) { message("\ucf54\uc778\ubca0\uc774\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   end_sec   <- as.integer(Sys.time())
@@ -82,7 +84,7 @@ fetch_coinbase <- function(market, count = 200) {
     "?granularity=60&start=", start_sec, "&end=", end_sec
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("coinbase", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -137,6 +139,7 @@ fetch_coinbase <- function(market, count = 200) {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 fetch_coinbase_range <- function(market, from, to, unit = "min") {
+  if (.exch_down("coinbase")) return(NULL)   # breaker open: skip (utils.R)
   sym <- coinbase_trading_pairs(market)
   if (is.null(sym)) { message("\ucf54\uc778\ubca0\uc774\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   granularity <- switch(unit, "min" = 60L, "hour" = 3600L, "day" = 86400L,
@@ -152,7 +155,7 @@ fetch_coinbase_range <- function(market, from, to, unit = "min") {
       url <- paste0("https://api.exchange.coinbase.com/products/", sym, "/candles",
                     "?granularity=", granularity,
                     "&start=", cur_start, "&end=", cur_end)
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(30))
+      res <- .api_get("coinbase", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(30))
       if (status_code(res) != 200) { cur_start <- cur_end + 1; if (cur_start > end_sec) break; next }
 
       raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"), simplifyVector = TRUE)
@@ -218,6 +221,7 @@ fetch_coinbase_range <- function(market, from, to, unit = "min") {
 #' @importFrom dplyr %>% bind_rows
 #' @export
 get_coinbase_prices <- function(market) {
+  if (.exch_down("coinbase")) return(NULL)   # breaker open: skip (utils.R)
   syms <- vapply(market, function(m) {
     s <- coinbase_trading_pairs(m)
     if (is.null(s)) { message("\ucf54\uc778\ubca0\uc774\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", m, ")"); NA_character_ }
@@ -234,8 +238,8 @@ get_coinbase_prices <- function(market) {
     base_url <- "https://api.exchange.coinbase.com/products/"
     hdrs <- add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json")
     tryCatch({
-      r_tk <- GET(paste0(base_url, sym, "/ticker"), hdrs, timeout(10))
-      r_st <- GET(paste0(base_url, sym, "/stats"),  hdrs, timeout(10))
+      r_tk <- .api_get("coinbase", paste0(base_url, sym, "/ticker"), hdrs, timeout(10))
+      r_st <- .api_get("coinbase", paste0(base_url, sym, "/stats"),  hdrs, timeout(10))
       if (status_code(r_tk) != 200 || status_code(r_st) != 200) {
         message("\ucf54\uc778\ubca0\uc774\uc2a4 HTTP \uc624\ub958 / ", mkt); return(NULL)
       }
@@ -302,6 +306,7 @@ get_coinbase_prices <- function(market) {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 get_coinbase_trades <- function(market, from, to) {
+  if (.exch_down("coinbase")) return(NULL)   # breaker open: skip (utils.R)
   sym <- coinbase_trading_pairs(market)
   if (is.null(sym)) { message("\ucf54\uc778\ubca0\uc774\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   all_rows <- list()
@@ -312,7 +317,7 @@ get_coinbase_trades <- function(market, from, to) {
       # 'before=N' returns trades newer than trade_id N — do NOT use for backward pagination
       url <- paste0("https://api.exchange.coinbase.com/products/", sym, "/trades?limit=100",
                     if (!is.null(cursor)) paste0("&after=", .fmt_id(cursor)) else "")
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
+      res <- .api_get("coinbase", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                  timeout(15))
       if (status_code(res) != 200) {
         message("\ucf54\uc778\ubca0\uc774\uc2a4 HTTP ", status_code(res), " / ", market,

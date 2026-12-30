@@ -50,8 +50,10 @@ prefix.
 - **Trade tick data.** `get_*_trades()` returns individual executions
   with `time_kst`, `trade_price`, `volume`, `ask_bid`, and
   `sequential_id`.
-- **Session-level caching.** Trading pair lists are fetched once per R
-  session and cached in memory, avoiding redundant API calls.
+- **Session-level caching.** Trading pair lists are cached in memory and
+  refreshed after `getOption("cryptoAPIs.pairs_ttl", 6h)`, or at once when
+  a requested market is missing (a new listing). A failed refresh keeps the
+  previous list.
 - **Tidy output.** All functions return a `data.frame` (or `tibble`)
   ready for downstream analysis with dplyr, ggplot2, etc.
 - **Graceful error handling.** Every function returns `NULL` on failure

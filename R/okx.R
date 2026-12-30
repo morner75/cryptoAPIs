@@ -28,9 +28,9 @@
 #' @export
 
 okx_trading_pairs <- function(market = NULL, inst_type = "SPOT") {
-  if (!exists(inst_type, envir = .okx_pairs_cache)) {
+  fetch <- function() {
     tryCatch({
-      res <- GET("https://www.okx.com/api/v5/public/instruments",
+      res <- .api_get("okx", "https://www.okx.com/api/v5/public/instruments",
                  query  = list(instType = inst_type),
                  accept("application/json"))
       if (status_code(res) != 200) {
@@ -49,11 +49,10 @@ okx_trading_pairs <- function(market = NULL, inst_type = "SPOT") {
           symbol   = instId,
           market   = paste(asset, quote, sep = "-")
         )
-      assign(inst_type, df, envir = .okx_pairs_cache)
-    }, error = function(e) { message("OKX \uc624\ub958: ", e$message); return(NULL) })
+      df
+    }, error = function(e) { message("OKX \uc624\ub958: ", e$message); NULL })
   }
-  if (!exists(inst_type, envir = .okx_pairs_cache)) return(NULL)
-  .pick_symbol(get(inst_type, envir = .okx_pairs_cache), market, "OKX")
+  .cached_pairs(.okx_pairs_cache, inst_type, market, "OKX", fetch, exch = "okx")
 }
 
 
@@ -80,12 +79,13 @@ okx_trading_pairs <- function(market = NULL, inst_type = "SPOT") {
 #' @importFrom dplyr %>% bind_rows arrange
 #' @export
 fetch_okx <- function(market, count = 100) {
+  if (.exch_down("okx")) return(NULL)   # breaker open: skip (utils.R)
   sym <- okx_trading_pairs(market)
   if (is.null(sym)) { message("OKX: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0("https://www.okx.com/api/v5/market/candles",
                 "?instId=", sym, "&bar=1m&limit=", min(count, 300))
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("okx", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -138,6 +138,7 @@ fetch_okx <- function(market, count = 100) {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 fetch_okx_range <- function(market, from, to, unit = "min") {
+  if (.exch_down("okx")) return(NULL)   # breaker open: skip (utils.R)
   sym <- okx_trading_pairs(market)
   if (is.null(sym)) { message("OKX: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   bar_str <- switch(unit, "min" = "1m", "hour" = "1H", "day" = "1D",
@@ -151,7 +152,7 @@ fetch_okx_range <- function(market, from, to, unit = "min") {
       url <- paste0("https://www.okx.com/api/v5/market/history-candles",
                     "?instId=", sym, "&bar=", bar_str,
                     "&limit=100&after=", .fmt_id(after_ms))
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(30))
+      res <- .api_get("okx", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(30))
       if (status_code(res) != 200) break
 
       parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"), simplifyVector = FALSE)
@@ -220,6 +221,7 @@ fetch_okx_range <- function(market, from, to, unit = "min") {
 #' @importFrom dplyr %>% bind_rows
 #' @export
 get_okx_prices <- function(market, inst_type = "SPOT") {
+  if (.exch_down("okx")) return(NULL)   # breaker open: skip (utils.R)
   syms <- vapply(market, function(m) {
     s <- okx_trading_pairs(m, inst_type = inst_type)
     if (is.null(s)) { message("OKX: symbol \uc870\ud68c \uc2e4\ud328 (", m, ")"); NA_character_ }
@@ -235,7 +237,7 @@ get_okx_prices <- function(market, inst_type = "SPOT") {
     mkt <- valid_markets[i]
     url <- paste0("https://www.okx.com/api/v5/market/ticker?instId=", sym)
     tryCatch({
-      res <- GET(url,
+      res <- .api_get("okx", url,
                  add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                  timeout(10))
       if (status_code(res) != 200) {
@@ -306,6 +308,7 @@ get_okx_prices <- function(market, inst_type = "SPOT") {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 get_okx_trades <- function(market, from, to) {
+  if (.exch_down("okx")) return(NULL)   # breaker open: skip (utils.R)
   sym <- okx_trading_pairs(market)
   if (is.null(sym)) { message("OKX: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   from_ms  <- round(as.numeric(from) * 1000)
@@ -316,7 +319,7 @@ get_okx_trades <- function(market, from, to) {
       # type=2: timestamp-based cursor; after=N returns trades with ts < N
       url <- paste0("https://www.okx.com/api/v5/market/history-trades",
                     "?instId=", sym, "&limit=100&type=2&after=", .fmt_id(after_ms))
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
+      res <- .api_get("okx", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                  timeout(15))
       if (status_code(res) != 200) break
       parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"), flatten = TRUE)

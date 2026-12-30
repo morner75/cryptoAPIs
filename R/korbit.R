@@ -26,14 +26,16 @@
 #' @importFrom stringr str_extract str_to_upper
 #' @export
 korbit_trading_pairs <- function(market = NULL) {
-  if (!exists("pairs", envir = .korbit_pairs_cache)) {
+  fetch <- function() {
     tryCatch({
-      res <- GET("https://api.korbit.co.kr/v2/currencyPairs",
+      res <- .api_get("korbit", "https://api.korbit.co.kr/v2/currencyPairs",
                  accept("application/json"))
       if (status_code(res) != 200) {
         message("\ucf54\ube57 \uc624\ub958: HTTP ", status_code(res)); return(NULL)
       }
-      df <- fromJSON(content(res, as = "text", encoding = "UTF-8")) %>%
+      raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"))
+      if (length(raw) == 0) return(NULL)   # "[]": exchange down (see .cached_pairs)
+      df <- raw %>%
         `[[`("data") %>%
         filter(status == "launched") %>%
         transmute(
@@ -43,11 +45,10 @@ korbit_trading_pairs <- function(market = NULL) {
           symbol   = symbol,
           market   = paste(asset, quote, sep = "-")
         )
-      assign("pairs", df, envir = .korbit_pairs_cache)
-    }, error = function(e) { message("\ucf54\ube57 \uc624\ub958: ", e$message); return(NULL) })
+      df
+    }, error = function(e) { message("\ucf54\ube57 \uc624\ub958: ", e$message); NULL })
   }
-  if (!exists("pairs", envir = .korbit_pairs_cache)) return(NULL)
-  .pick_symbol(.korbit_pairs_cache$pairs, market, "\ucf54\ube57")
+  .cached_pairs(.korbit_pairs_cache, "pairs", market, "\ucf54\ube57", fetch, exch = "korbit")
 }
 
 
@@ -74,6 +75,7 @@ korbit_trading_pairs <- function(market = NULL) {
 #' @importFrom dplyr %>% arrange
 #' @export
 fetch_korbit <- function(market, count = 200) {
+  if (.exch_down("korbit")) return(NULL)   # breaker open: skip (utils.R)
   sym <- korbit_trading_pairs(market)
   if (is.null(sym)) { message("\ucf54\ube57: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0(
@@ -81,7 +83,7 @@ fetch_korbit <- function(market, count = 200) {
     "?symbol=", sym, "&interval=1&limit=", count
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("korbit", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -146,11 +148,12 @@ fetch_korbit <- function(market, count = 200) {
 #' @importFrom dplyr %>% filter distinct arrange
 #' @export
 get_korbit_trades <- function(market, from, to) {
+  if (.exch_down("korbit")) return(NULL)   # breaker open: skip (utils.R)
   sym <- korbit_trading_pairs(market)
   if (is.null(sym)) { message("\ucf54\ube57: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0("https://api.korbit.co.kr/v2/trades?symbol=", sym, "&limit=500")
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("korbit", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(15))
     if (status_code(res) != 200) {
@@ -221,6 +224,7 @@ get_korbit_trades <- function(market, from, to) {
 #' @importFrom jsonlite fromJSON
 #' @export
 get_korbit_prices <- function(market) {
+  if (.exch_down("korbit")) return(NULL)   # breaker open: skip (utils.R)
   syms <- vapply(market, function(m) {
     s <- korbit_trading_pairs(m)
     if (is.null(s)) { message("\ucf54\ube57: symbol \uc870\ud68c \uc2e4\ud328 (", m, ")"); NA_character_ }
@@ -234,7 +238,7 @@ get_korbit_prices <- function(market) {
     "?symbol=", paste(syms[valid], collapse = ",")
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("korbit", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -305,6 +309,7 @@ get_korbit_prices <- function(market) {
 #' @importFrom dplyr %>% arrange
 #' @export
 get_korbit_orderbook <- function(market, count = 30) {
+  if (.exch_down("korbit")) return(NULL)   # breaker open: skip (utils.R)
   sym <- korbit_trading_pairs(market)
   if (is.null(sym)) { message("\ucf54\ube57: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0(
@@ -312,7 +317,7 @@ get_korbit_orderbook <- function(market, count = 30) {
     "?symbol=", sym, "&limit=", count
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("korbit", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -378,6 +383,7 @@ get_korbit_orderbook <- function(market, count = 30) {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 fetch_korbit_range <- function(market, from, to, unit = "min") {
+  if (.exch_down("korbit")) return(NULL)   # breaker open: skip (utils.R)
   sym <- korbit_trading_pairs(market)
   if (is.null(sym)) { message("\ucf54\ube57: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   interval_str <- switch(unit, "min" = "1", "hour" = "60", "day" = "1D",
@@ -393,7 +399,7 @@ fetch_korbit_range <- function(market, from, to, unit = "min") {
                     "&interval=", interval_str,
                     "&limit=200",
                     "&before=", cur_before)
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(15))
+      res <- .api_get("korbit", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(15))
       if (status_code(res) != 200) break
       parsed <- fromJSON(content(res, as = "text", encoding = "UTF-8"), flatten = TRUE)
       if (is.null(parsed$success) || !isTRUE(parsed$success)) break

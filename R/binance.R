@@ -23,14 +23,16 @@
 #' @importFrom dplyr %>% filter transmute
 #' @export
 binance_trading_pairs <- function(market = NULL) {
-  if (!exists("pairs", envir = .binance_pairs_cache)) {
+  fetch <- function() {
     tryCatch({
-      res <- GET("https://api.binance.com/api/v3/exchangeInfo",
+      res <- .api_get("binance", "https://api.binance.com/api/v3/exchangeInfo",
                  accept("application/json"))
       if (status_code(res) != 200) {
         message("\ubc14\uc774\ub0b8\uc2a4 \uc624\ub958: HTTP ", status_code(res)); return(NULL)
       }
-      df <- fromJSON(content(res, as = "text", encoding = "UTF-8")) %>%
+      raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"))
+      if (length(raw) == 0) return(NULL)   # "[]": exchange down (see .cached_pairs)
+      df <- raw %>%
         `[[`("symbols") %>%
         filter(status == "TRADING") %>%
         transmute(
@@ -40,11 +42,10 @@ binance_trading_pairs <- function(market = NULL) {
           symbol   = symbol,
           market   = paste(asset, quote, sep = "-")
         )
-      assign("pairs", df, envir = .binance_pairs_cache)
-    }, error = function(e) { message("\ubc14\uc774\ub0b8\uc2a4 \uc624\ub958: ", e$message); return(NULL) })
+      df
+    }, error = function(e) { message("\ubc14\uc774\ub0b8\uc2a4 \uc624\ub958: ", e$message); NULL })
   }
-  if (!exists("pairs", envir = .binance_pairs_cache)) return(NULL)
-  .pick_symbol(.binance_pairs_cache$pairs, market, "\ubc14\uc774\ub0b8\uc2a4")
+  .cached_pairs(.binance_pairs_cache, "pairs", market, "\ubc14\uc774\ub0b8\uc2a4", fetch, exch = "binance")
 }
 
 
@@ -71,6 +72,7 @@ binance_trading_pairs <- function(market = NULL) {
 #' @importFrom dplyr %>% arrange
 #' @export
 fetch_binance <- function(market, count = 200) {
+  if (.exch_down("binance")) return(NULL)   # breaker open: skip (utils.R)
   sym <- binance_trading_pairs(market)
   if (is.null(sym)) { message("\ubc14\uc774\ub0b8\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0(
@@ -78,7 +80,7 @@ fetch_binance <- function(market, count = 200) {
     "?symbol=", sym, "&interval=1m&limit=", count
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("binance", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -133,6 +135,7 @@ fetch_binance <- function(market, count = 200) {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 fetch_binance_range <- function(market, from, to, unit = "min") {
+  if (.exch_down("binance")) return(NULL)   # breaker open: skip (utils.R)
   sym <- binance_trading_pairs(market)
   if (is.null(sym)) { message("\ubc14\uc774\ub0b8\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   interval_str <- switch(unit, "min" = "1m", "hour" = "1h", "day" = "1d",
@@ -146,7 +149,7 @@ fetch_binance_range <- function(market, from, to, unit = "min") {
                     "?symbol=", sym, "&interval=", interval_str,
                     "&startTime=", .fmt_id(start_ms), "&endTime=", .fmt_id(end_ms),
                     "&limit=1000")
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(30))
+      res <- .api_get("binance", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(30))
       if (status_code(res) != 200) break
       raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"), simplifyVector = TRUE)
       if (is.null(raw) || length(raw) == 0) break
@@ -213,6 +216,7 @@ fetch_binance_range <- function(market, from, to, unit = "min") {
 #' @importFrom dplyr %>%
 #' @export
 get_binance_prices <- function(market) {
+  if (.exch_down("binance")) return(NULL)   # breaker open: skip (utils.R)
   syms <- vapply(market, function(m) {
     s <- binance_trading_pairs(m)
     if (is.null(s)) { message("\ubc14\uc774\ub0b8\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", m, ")"); NA_character_ }
@@ -228,7 +232,7 @@ get_binance_prices <- function(market) {
     "?symbols=", URLencode(toJSON(valid_syms, auto_unbox = FALSE), reserved = FALSE)
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("binance", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -289,6 +293,7 @@ get_binance_prices <- function(market) {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 get_binance_trades <- function(market, from, to) {
+  if (.exch_down("binance")) return(NULL)   # breaker open: skip (utils.R)
   sym <- binance_trading_pairs(market)
   if (is.null(sym)) { message("\ubc14\uc774\ub0b8\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   from_ms  <- round(as.numeric(from) * 1000)
@@ -307,7 +312,7 @@ get_binance_trades <- function(market, from, to) {
                       "?symbol=", sym,
                       "&fromId=", .fmt_id(from_id), "&limit=1000")
       }
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
+      res <- .api_get("binance", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                  timeout(15))
       if (status_code(res) != 200) break
       raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"), flatten = TRUE)

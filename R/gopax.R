@@ -26,14 +26,16 @@
 #' @importFrom stringr str_c
 #' @export
 gopax_trading_pairs <- function(market = NULL) {
-  if (!exists("pairs", envir = .gopax_pairs_cache)) {
+  fetch <- function() {
     tryCatch({
-      res <- GET("https://api.gopax.co.kr/trading-pairs",
+      res <- .api_get("gopax", "https://api.gopax.co.kr/trading-pairs",
                  accept("application/json"))
       if (status_code(res) != 200) {
         message("\uace0\ud30d\uc2a4 \uc624\ub958: HTTP ", status_code(res)); return(NULL)
       }
-      df <- fromJSON(content(res, as = "text", encoding = "UTF-8")) %>%
+      raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"))
+      if (length(raw) == 0) return(NULL)   # "[]": exchange down (see .cached_pairs)
+      df <- raw %>%
         transmute(
           exchange = "gopax",
           asset    = baseAsset,
@@ -41,11 +43,10 @@ gopax_trading_pairs <- function(market = NULL) {
           symbol   = str_c(baseAsset, quoteAsset, sep = "-"),
           market   = paste(asset, quote, sep = "-")
         )
-      assign("pairs", df, envir = .gopax_pairs_cache)
-    }, error = function(e) { message("\uace0\ud30d\uc2a4 \uc624\ub958: ", e$message); return(NULL) })
+      df
+    }, error = function(e) { message("\uace0\ud30d\uc2a4 \uc624\ub958: ", e$message); NULL })
   }
-  if (!exists("pairs", envir = .gopax_pairs_cache)) return(NULL)
-  .pick_symbol(.gopax_pairs_cache$pairs, market, "\uace0\ud30d\uc2a4")
+  .cached_pairs(.gopax_pairs_cache, "pairs", market, "\uace0\ud30d\uc2a4", fetch, exch = "gopax")
 }
 
 
@@ -72,6 +73,7 @@ gopax_trading_pairs <- function(market = NULL) {
 #' @importFrom dplyr %>% arrange
 #' @export
 fetch_gopax <- function(market, count = 200) {
+  if (.exch_down("gopax")) return(NULL)   # breaker open: skip (utils.R)
   sym <- gopax_trading_pairs(market)
   if (is.null(sym)) { message("\uace0\ud30d\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   end_ms   <- round(as.numeric(Sys.time()) * 1000)
@@ -82,7 +84,7 @@ fetch_gopax <- function(market, count = 200) {
     "&interval=1&limit=", count
   )
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("gopax", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -135,6 +137,7 @@ fetch_gopax <- function(market, count = 200) {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 get_gopax_trades <- function(market, from, to) {
+  if (.exch_down("gopax")) return(NULL)   # breaker open: skip (utils.R)
   sym <- gopax_trading_pairs(market)
   if (is.null(sym)) { message("\uace0\ud30d\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   all_rows <- list()
@@ -146,7 +149,7 @@ get_gopax_trades <- function(market, from, to) {
                     "?limit=100",
                     if (!is.null(pastmax)) paste0("&pastmax=", .fmt_id(pastmax))
                     else paste0("&before=", .fmt_id(before_s)))
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
+      res <- .api_get("gopax", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                  timeout(15))
       if (status_code(res) != 200) {
         message("\uace0\ud30d\uc2a4 HTTP ", status_code(res), " / ", market,
@@ -223,6 +226,7 @@ get_gopax_trades <- function(market, from, to) {
 #' @importFrom dplyr %>% bind_rows
 #' @export
 get_gopax_prices <- function(market) {
+  if (.exch_down("gopax")) return(NULL)   # breaker open: skip (utils.R)
   syms <- vapply(market, function(m) {
     s <- gopax_trading_pairs(m)
     if (is.null(s)) { message("\uace0\ud30d\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", m, ")"); NA_character_ }
@@ -235,7 +239,7 @@ get_gopax_prices <- function(market) {
 
   # Bulk OHLC stats (one call for all pairs)
   stats_map <- tryCatch({
-    res <- GET("https://api.gopax.co.kr/trading-pairs/stats",
+    res <- .api_get("gopax", "https://api.gopax.co.kr/trading-pairs/stats",
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) list()
@@ -258,7 +262,7 @@ get_gopax_prices <- function(market) {
     mkt <- valid_markets[i]
     url <- paste0("https://api.gopax.co.kr/trading-pairs/", sym, "/ticker")
     tryCatch({
-      res <- GET(url,
+      res <- .api_get("gopax", url,
                  add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                  timeout(10))
       if (status_code(res) != 200) {
@@ -329,11 +333,12 @@ get_gopax_prices <- function(market) {
 #' @importFrom dplyr %>% arrange
 #' @export
 get_gopax_orderbook <- function(market, count = 30, level = 0) {
+  if (.exch_down("gopax")) return(NULL)   # breaker open: skip (utils.R)
   sym <- gopax_trading_pairs(market)
   if (is.null(sym)) { message("\uace0\ud30d\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   url <- paste0("https://api.gopax.co.kr/trading-pairs/", sym, "/book")
   tryCatch({
-    res <- GET(url,
+    res <- .api_get("gopax", url,
                add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"),
                timeout(10))
     if (status_code(res) != 200) {
@@ -394,6 +399,7 @@ get_gopax_orderbook <- function(market, count = 30, level = 0) {
 #' @importFrom dplyr %>% bind_rows filter distinct arrange
 #' @export
 fetch_gopax_range <- function(market, from, to, unit = "min") {
+  if (.exch_down("gopax")) return(NULL)   # breaker open: skip (utils.R)
   sym <- gopax_trading_pairs(market)
   if (is.null(sym)) { message("\uace0\ud30d\uc2a4: symbol \uc870\ud68c \uc2e4\ud328 (", market, ")"); return(NULL) }
   interval_min <- switch(unit, "min" = 1L, "hour" = 30L, "day" = 1440L,
@@ -409,7 +415,7 @@ fetch_gopax_range <- function(market, from, to, unit = "min") {
                     "/candles?start=", sprintf("%.0f", cur_start),
                     "&end=", sprintf("%.0f", cur_end),
                     "&interval=", interval_min, "&limit=1024")
-      res <- GET(url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(15))
+      res <- .api_get("gopax", url, add_headers(`User-Agent` = "Mozilla/5.0", `Accept` = "application/json"), timeout(15))
       if (status_code(res) == 200) {
         raw <- fromJSON(content(res, as = "text", encoding = "UTF-8"), simplifyVector = TRUE)
         if (!is.null(raw) && length(raw) > 0) {

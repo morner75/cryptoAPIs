@@ -55,7 +55,9 @@ Each exchange module (`R/{exchange}.R`) exposes the same function surface:
 
 **Standardized OHLCV output columns:** `time_kst` (POSIXct, Asia/Seoul), `opening_price`, `high_price`, `low_price`, `trade_price` (close), `volume`.
 
-**Session-level caching:** Trading pair lists are fetched once per R session and cached in memory, avoiding redundant API calls.
+**Session-level caching:** Trading pair lists are cached in memory per R session (`.cached_pairs()` in `R/utils.R`). A list older than `getOption("cryptoAPIs.pairs_ttl", 6h)` is refetched, a market missing from the list triggers one refetch (so a long-lived Shiny app sees new listings), a failed refresh keeps serving the previous list, and nothing is re-asked within 60 s of an attempt.
+
+**Exchange circuit breaker:** Every HTTP request goes through `.api_get(exch, url, ...)` in `R/utils.R` (a drop-in for `httr::GET` that also adds a default `timeout(getOption("cryptoAPIs.timeout", 15))`; a caller's own `timeout()` wins). Per process and per exchange, `getOption("cryptoAPIs.breaker_threshold", 5)` consecutive failures (transport error, non-2xx except 429, or an empty/failed trading-pair list) open the breaker for `getOption("cryptoAPIs.breaker_cooldown", 300)` s: exported `fetch_*`/`get_*` return `NULL` at once (`if (.exch_down("x")) return(NULL)` at the top of each), and `.cached_pairs()` serves the cached list without asking. After the cooldown one request is let through; a failure reopens it at once, a success closes it. `exchange_status()` reports the state. Motivation: GOPAX went down in 2026-11 (`/trading-pairs` answered `200 []`, candles 404) and the single-threaded ORBIT Shiny process stopped answering HTTP while it polled the dead exchange market by market. **New request code must use `.api_get()`, never bare `GET()`.**
 
 **`R/utils.R`** contains `merge_ohlc_datasets(...)` and `merge_trades_datasets(...)` for combining multiple saved RDS files.
 
